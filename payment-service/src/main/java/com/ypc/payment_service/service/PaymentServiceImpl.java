@@ -1,5 +1,7 @@
 package com.ypc.payment_service.service;
 
+import org.springframework.stereotype.Service;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ypc.payment_service.gateway.SimulatedBankGateway;
 import com.ypc.payment_service.repository.IdempotencyKeyRepository;
@@ -8,10 +10,13 @@ import com.ypc.payment_service.repository.PaymentRepository;
 import com.ypc.payment_service.requestDtos.CreatePaymentRequest;
 import com.ypc.payment_service.responseDtos.PaymentResponse;
 
+import jakarta.transaction.Transactional;
+
 /**
  * Service implementation coordinating payment persistence, idempotency,
  * outbox events, and the simulated bank gateway.
  */
+@Service
 public class PaymentServiceImpl implements PaymentService {
 
     // Repositories and gateway used to coordinate the payment workflow.
@@ -30,6 +35,7 @@ public class PaymentServiceImpl implements PaymentService {
      * @param gateway simulated bank gateway used to process charges
      * @param objectMapper serializer used to create JSON event and response data
      */
+   
     PaymentServiceImpl(PaymentRepository paymentRepo,
                           IdempotencyKeyRepository idempotencyRepo,
                           OutboxEventRepository outboxRepo,
@@ -55,9 +61,9 @@ public class PaymentServiceImpl implements PaymentService {
      * @throws UnsupportedOperationException until the payment workflow is implemented
      */
     @Override
+    @Transactional
     public PaymentResponse processPayment(String idempotencyKey, CreatePaymentRequest request) {
-        // TODO: Coordinate idempotency lookup, payment persistence, gateway charging,
-        // and transactional outbox event creation.
+        
         throw new UnsupportedOperationException("Unimplemented method 'processPayment'");
     }
     
