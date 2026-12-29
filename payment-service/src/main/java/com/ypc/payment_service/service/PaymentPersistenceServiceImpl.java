@@ -2,12 +2,14 @@ package com.ypc.payment_service.service;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Map;
 import java.util.UUID;
 
 import org.springframework.stereotype.Service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ypc.payment_service.entity.IdempotencyKeyEntity;
+import com.ypc.payment_service.entity.OutboxEventEntity;
 import com.ypc.payment_service.entity.PaymentEntity;
 import com.ypc.payment_service.repository.IdempotencyKeyRepository;
 import com.ypc.payment_service.repository.OutboxEventRepository;
@@ -18,14 +20,31 @@ import com.ypc.payment_service.responseDtos.PaymentResponse;
 
 import jakarta.transaction.Transactional;
 
+/**
+ * FIX (Self-Invocation Trap):
+ * @Transactional methods live in this SEPARATE @Service bean so that calls from
+ * PaymentService pass through Spring's proxy ("front door") and actually start
+ * a real database transaction. If these methods lived inside PaymentService and
+ * were called via this.initiatePayment(), Spring would silently ignore @Transactional.
+ */
+
 @Service
 public class PaymentPersistenceServiceImpl implements PaymentPersistenceService {
     
+    // Persistence dependencies used to coordinate payment and idempotency state.
     private final PaymentRepository paymentRepo;
     private final IdempotencyKeyRepository idempotencyRepo;
     private final OutboxEventRepository outboxRepo;
     private final ObjectMapper objectMapper;
 
+    /**
+     * Creates the persistence service with its required repositories and serializer.
+     *
+     * @param paymentRepo repository for payment records
+     * @param idempotencyRepo repository for idempotency keys and cached responses
+     * @param outboxRepo repository for transactional outbox events
+     * @param objectMapper serializer used for cached responses and event payloads
+     */
     public PaymentPersistenceServiceImpl(PaymentRepository paymentRepo,
                                      IdempotencyKeyRepository idempotencyRepo,
                                      OutboxEventRepository outboxRepo,
@@ -44,14 +63,15 @@ public class PaymentPersistenceServiceImpl implements PaymentPersistenceService 
      */
     @Transactional
     public InitResult initiatePayment(String idempotencyKey, String requestHash, CreatePaymentRequest request) {
+        // Reuse or validate an existing idempotency record before starting new work.
         var existingOpt = idempotencyRepo.findById(idempotencyKey);
         if(existingOpt.isPresent()) {
             IdempotencyKeyEntity existing = existingOpt.get();
-            // Reject if the same key is reused with a different amount/payload
+            // Reject if the same key is reused with a different payment payload.
             if(!existing.getRequestHash().equals(requestHash)) {
                 throw new IllegalArgumentException("Idempotency key already used with a different request");
             }
-            // Safe retry: return the original cached response without charging again
+            // Return the original result for a completed request so it is not charged twice.
             if("COMPLETED".equals(existing.getStatus())) {
                 try {
                     PaymentResponse cached = objectMapper.readValue(existing.getResponseBody(), PaymentResponse.class);
@@ -60,11 +80,11 @@ public class PaymentPersistenceServiceImpl implements PaymentPersistenceService 
                     throw new RuntimeException("Failed to deserialize cached response", e);
                 }
             }
-            // Another request with the same key is currently waiting on the bank gateway
+            // Prevent concurrent or duplicate requests from starting a second charge.
             throw new IllegalStateException("Payment with this Idempotency-Key is currently in progress");
         }
         
-        // Atomically claim the key (PRIMARY KEY constraint blocks concurrent duplicate inserts)
+        // Claim the primary-key idempotency slot before creating the payment record.
         IdempotencyKeyEntity keyEntity = new IdempotencyKeyEntity();
         keyEntity.setIdempotencyKey(idempotencyKey);
         keyEntity.setRequestHash(requestHash);
@@ -72,7 +92,7 @@ public class PaymentPersistenceServiceImpl implements PaymentPersistenceService 
         keyEntity.setExpiresAt(Instant.now().plus(24,ChronoUnit.HOURS));
         idempotencyRepo.saveAndFlush(keyEntity);
 
-        // Record PENDING payment so we always have an audit trail even if the app crashes mid-charge
+        // Persist an auditable PENDING payment before invoking the external gateway.
         PaymentEntity payment = new PaymentEntity();
         payment.setId(UUID.randomUUID());
         payment.setAccountId(request.accountId());
@@ -87,10 +107,64 @@ public class PaymentPersistenceServiceImpl implements PaymentPersistenceService 
         return new InitResult(null, payment.getId());
     }
 
-    @Override
+    /**
+     * FIX Step 3 (Short DB Transaction ~2-5ms):
+     * After the external gateway finishes, open a fresh short transaction to
+     * update the payment status, insert the outbox event, and mark the
+     * idempotency key COMPLETED — all atomically (all succeed or all roll back).
+     */
+
+    @Transactional
     public PaymentResponse finalizePayment(UUID paymentId, String idempotencyKey, String status, String gatewayRef,
             String failureReason) {
-        // TODO Auto-generated method stub
-        throw new UnsupportedOperationException("Unimplemented method 'finalizePayment'");
+       // Load the payment and apply the gateway's final outcome.
+       PaymentEntity payment = paymentRepo.findById(paymentId).orElseThrow(() -> new IllegalStateException("Payment not found: " + paymentId));
+       payment.setStatus(status);
+       payment.setGatewayRef(gatewayRef);
+       payment.setFailureReason(failureReason);
+       payment.setUpdatedAt(Instant.now());
+       paymentRepo.save(payment);
+       
+       // Select the event type that downstream consumers will receive.
+       String eventType = "SUCCEEDED".equals(status) ? "PAYMENT_SUCCEEDED" : "PAYMENT_FAILED";
+        
+       PaymentResponse response = new PaymentResponse(payment.getId(), payment.getAccountId(), payment.getMerchantId(),
+               payment.getAmount(), payment.getCurrency(), payment.getStatus(), payment.getGatewayRef(),
+               payment.getFailureReason(), payment.getCreatedAt(), payment.getUpdatedAt());
+       try{
+        // Build the event payload as an immutable JSON-friendly map.
+        String eventPayload = objectMapper.writeValueAsString(Map.of(
+            "eventId", UUID.randomUUID().toString(),
+            "eventType", eventType,
+            "paymentId", payment.getId().toString(), 
+            "accountId", payment.getAccountId(),
+            "merchantId", payment.getMerchantId(), 
+            "amount", payment.getAmount().toString(),
+            "currency", payment.getCurrency(), 
+            "status", payment.getStatus()
+            
+        ));
+        // Save the outbox event in the same transaction as the payment status update.
+        OutboxEventEntity outbox = new OutboxEventEntity();
+        outbox.setId(UUID.randomUUID());
+        outbox.setAggregateType("PAYMENT");
+        outbox.setAggregateId(payment.getId());
+        outbox.setEventType(eventType);
+        outbox.setPayload(eventPayload);
+        outbox.setStatus("PENDING");
+        outboxRepo.save(outbox);
+
+        // Cache the final response so repeated idempotent requests receive the same result.
+        IdempotencyKeyEntity keyEntity = idempotencyRepo.findById(idempotencyKey)
+                .orElseThrow(() -> new IllegalStateException("Idempotency key not found: " + idempotencyKey));
+            keyEntity.setStatus("COMPLETED");
+            keyEntity.setResponseCode(200);
+            keyEntity.setResponseBody(objectMapper.writeValueAsString(response));
+            idempotencyRepo.save(keyEntity);
+       } catch (Exception e) {
+           throw new RuntimeException("Error serializing event payload", e);
+       }
+       return response;
     }
 }
+

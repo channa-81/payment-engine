@@ -13,40 +13,24 @@ import com.ypc.payment_service.responseDtos.PaymentResponse;
 import jakarta.transaction.Transactional;
 
 /**
- * Service implementation coordinating payment persistence, idempotency,
- * outbox events, and the simulated bank gateway.
+ * FIX (No @Transactional on this orchestrator class):
+ * Keeping processPayment() non-transactional ensures we NEVER hold a PostgreSQL
+ * connection open while waiting on the external bank API (prevents HikariCP
+ * connection pool exhaustion when the gateway is slow or down).
  */
+
 @Service
 public class PaymentServiceImpl implements PaymentService {
 
-    // Repositories and gateway used to coordinate the payment workflow.
-    private final PaymentRepository paymentRepo;
-    private final IdempotencyKeyRepository idempotencyRepo;
-    private final OutboxEventRepository outboxRepo;
+     private final PaymentPersistenceService persistenceService;
     private final SimulatedBankGateway gateway;
-    private final ObjectMapper objectMapper;
 
-    /**
-     * Creates a payment service with its required persistence and gateway dependencies.
-     *
-     * @param paymentRepo repository for persisted payment records
-     * @param idempotencyRepo repository for idempotency keys and responses
-     * @param outboxRepo repository for transactional outbox events
-     * @param gateway simulated bank gateway used to process charges
-     * @param objectMapper serializer used to create JSON event and response data
-     */
-   
-    PaymentServiceImpl(PaymentRepository paymentRepo,
-                          IdempotencyKeyRepository idempotencyRepo,
-                          OutboxEventRepository outboxRepo,
-                          SimulatedBankGateway gateway,
-                          ObjectMapper objectMapper) {
-        this.paymentRepo = paymentRepo;
-        this.idempotencyRepo = idempotencyRepo;
-        this.outboxRepo = outboxRepo;
+    public PaymentServiceImpl(PaymentPersistenceService persistenceService,
+                          SimulatedBankGateway gateway) {
+        this.persistenceService = persistenceService;
         this.gateway = gateway;
-        this.objectMapper = objectMapper;
     }
+
 
 
     /**
@@ -61,8 +45,22 @@ public class PaymentServiceImpl implements PaymentService {
      * @throws UnsupportedOperationException until the payment workflow is implemented
      */
     @Override
-    @Transactional
     public PaymentResponse processPayment(String idempotencyKey, CreatePaymentRequest request) {
+
+        String requestHash = sha256(request.accountId() + "|" + request.merchantId()
+                + "|" + request.amount().toPlainString() + "|" + request.currency());
+
+        // STEP 1 (Separate bean call -> @Transactional IS active via Spring proxy):
+        // Check idempotency key, save PENDING payment, then IMMEDIATELY release DB connection.
+        var init = persistenceService.initiatePayment(idempotencyKey, requestHash, request);
+        if (init.cachedResponse() != null) {
+            return init.cachedResponse(); // Duplicate retry — return cached response immediately
+        }
+        // STEP 2 (NO DB transaction active):
+        // Call external bank gateway safely. Even if it hangs for 10 seconds,
+        // ZERO database connections are blocked!
+
+
         
         throw new UnsupportedOperationException("Unimplemented method 'processPayment'");
     }

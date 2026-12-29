@@ -25,4 +25,10 @@ public record PaymentResponse(
     String status,
     String gatewayRef,
     Instant createAt
-) {}
+) {
+
+    public PaymentResponse(UUID id, String accountId2, String merchantId, BigDecimal amount2, String currency2,
+            String status2, String gatewayRef2, String failureReason, Instant createdAt, Instant updatedAt) {
+        this(id, accountId2, merchantId, amount2, currency2, status2, gatewayRef2, createdAt);
+    }
+}

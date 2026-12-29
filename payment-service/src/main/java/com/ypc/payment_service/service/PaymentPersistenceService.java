@@ -8,7 +8,9 @@ import com.ypc.payment_service.responseDtos.PaymentResponse;
 
 public interface PaymentPersistenceService {
     
-    InitResult  initiatePayment(String idempotencyKey, String requestHash, CreatePaymentRequest request);
+    InitResult  initiatePayment(String idempotencyKey, 
+                                        String requestHash, 
+                                        CreatePaymentRequest request);
     PaymentResponse finalizePayment(UUID paymentId,
                                            String idempotencyKey,
                                            String status,
