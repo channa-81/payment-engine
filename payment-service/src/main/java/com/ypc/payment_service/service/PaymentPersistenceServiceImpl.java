@@ -5,6 +5,8 @@ import java.time.temporal.ChronoUnit;
 import java.util.Map;
 import java.util.UUID;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -30,6 +32,8 @@ import jakarta.transaction.Transactional;
 
 @Service
 public class PaymentPersistenceServiceImpl implements PaymentPersistenceService {
+
+    private static final Logger log = LoggerFactory.getLogger(PaymentPersistenceServiceImpl.class);
     
     // Persistence dependencies used to coordinate payment and idempotency state.
     private final PaymentRepository paymentRepo;
@@ -69,6 +73,10 @@ public class PaymentPersistenceServiceImpl implements PaymentPersistenceService 
             IdempotencyKeyEntity existing = existingOpt.get();
             // Reject if the same key is reused with a different payment payload.
             if(!existing.getRequestHash().equals(requestHash)) {
+                log.atWarn()
+                        .addKeyValue("eventName", "payment.idempotency.conflict")
+                        .addKeyValue("reason", "request_hash_mismatch")
+                        .log("Idempotency key reused with a different request");
                 throw new IllegalArgumentException("Idempotency key already used with a different request");
             }
             // Return the original result for a completed request so it is not charged twice.
@@ -77,10 +85,18 @@ public class PaymentPersistenceServiceImpl implements PaymentPersistenceService 
                     PaymentResponse cached = objectMapper.readValue(existing.getResponseBody(), PaymentResponse.class);
                     return new InitResult(cached, null);
                 } catch (Exception e) {
+                    log.atError()
+                            .addKeyValue("eventName", "payment.idempotency.cached_response_read_failed")
+                            .addKeyValue("errorType", e.getClass().getSimpleName())
+                            .setCause(e)
+                            .log("Failed to deserialize cached payment response");
                     throw new RuntimeException("Failed to deserialize cached response", e);
                 }
             }
             // Prevent concurrent or duplicate requests from starting a second charge.
+            log.atInfo()
+                    .addKeyValue("eventName", "payment.idempotency.in_progress")
+                    .log("Payment request with this idempotency key is already in progress");
             throw new IllegalStateException("Payment with this Idempotency-Key is currently in progress");
         }
         
@@ -162,6 +178,13 @@ public class PaymentPersistenceServiceImpl implements PaymentPersistenceService 
             keyEntity.setResponseBody(objectMapper.writeValueAsString(response));
             idempotencyRepo.save(keyEntity);
        } catch (Exception e) {
+           log.atError()
+                   .addKeyValue("eventName", "payment.persistence.finalization_failed")
+                   .addKeyValue("paymentId", paymentId)
+                   .addKeyValue("eventType", eventType)
+                   .addKeyValue("errorType", e.getClass().getSimpleName())
+                   .setCause(e)
+                   .log("Payment finalization persistence failed");
            throw new RuntimeException("Error serializing event payload", e);
        }
        return response;

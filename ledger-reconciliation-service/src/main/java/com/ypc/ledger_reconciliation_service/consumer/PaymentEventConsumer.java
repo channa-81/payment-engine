@@ -8,6 +8,7 @@ import com.ypc.ledger_reconciliation_service.repository.LedgerEntryRepository;
 import com.ypc.ledger_reconciliation_service.repository.ProcessedEventRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -15,7 +16,7 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.UUID;
 
-
+@Component
 public class PaymentEventConsumer {
     private static final Logger log = LoggerFactory.getLogger(PaymentEventConsumer.class);
     private final ProcessedEventRepository processedEventRepository;
@@ -29,37 +30,64 @@ public class PaymentEventConsumer {
         this.objectMapper = objectMapper;
     }
 
-    @KafkaListener
+    @KafkaListener(topics = "payment-events")
     @Transactional
     public void consume(String message) throws Exception{
-        JsonNode node = objectMapper.readTree(message);
-        UUID eventId = UUID.fromString(node.get("eventId").asText());
-        String eventType = node.get("evenType").asText();
+        UUID eventId = null;
+        UUID paymentId = null;
+        String eventType = null;
+        try {
+            JsonNode node = objectMapper.readTree(message);
+            eventId = UUID.fromString(node.get("eventId").asText());
+            eventType = node.get("eventType").asText();
 
-        // Idempotency check: bypass if already processed
-        if(processedEventRepository.existsById(eventId)){
-            log.info("Skipping dublicate event: {}", eventId);
-            return;
+            // Idempotency check: bypass if already processed.
+            if (processedEventRepository.existsById(eventId)) {
+                log.atInfo()
+                        .addKeyValue("eventName", "ledger.event.duplicate")
+                        .addKeyValue("eventId", eventId)
+                        .addKeyValue("eventType", eventType)
+                        .log("Skipping duplicate payment event");
+                return;
+            }
+
+            int entriesCreated = 0;
+            if ("PAYMENT_SUCCEEDED".equals(eventType)) {
+                paymentId = UUID.fromString(node.get("paymentId").asText());
+                BigDecimal amount = new BigDecimal(node.get("amount").asText());
+                String currency = node.get("currency").asText();
+
+                // Double-entry record creation: DEBIT payer, CREDIT payee.
+                LedgerEntryEntity debit = buildEntry(paymentId, node.get("accountId").asText(), "DEBIT", amount, currency);
+                LedgerEntryEntity credit = buildEntry(paymentId, node.get("merchantId").asText(), "CREDIT", amount, currency);
+                ledgerEntryRepository.save(debit);
+                ledgerEntryRepository.save(credit);
+                entriesCreated = 2;
+            }
+
+            ProcessedEventEntity processedEventEntity = new ProcessedEventEntity();
+            processedEventEntity.setEventId(eventId);
+            processedEventEntity.setEventType(eventType);
+            processedEventEntity.setProcessedAt(Instant.now());
+            processedEventRepository.save(processedEventEntity);
+            log.atInfo()
+                    .addKeyValue("eventName", "ledger.event.processed")
+                    .addKeyValue("eventId", eventId)
+                    .addKeyValue("eventType", eventType)
+                    .addKeyValue("paymentId", paymentId)
+                    .addKeyValue("ledgerEntriesCreated", entriesCreated)
+                    .log("Payment event processed");
+        } catch (Exception ex) {
+            log.atError()
+                    .addKeyValue("eventName", "ledger.event.processing_failed")
+                    .addKeyValue("eventId", eventId)
+                    .addKeyValue("eventType", eventType)
+                    .addKeyValue("paymentId", paymentId)
+                    .addKeyValue("errorType", ex.getClass().getSimpleName())
+                    .setCause(ex)
+                    .log("Payment event processing failed");
+            throw ex;
         }
-
-        if("PAYMENT_SUCCEEDED".equals(eventType)){
-            UUID paymentId =UUID.fromString(node.get("paymentId").asText());
-            BigDecimal amount = new BigDecimal(node.get("amount").asText());
-            String currency = node.get("currency").asText();
-
-            // Double-entry record creation: DEBIT payer, CREDIT payee
-            LedgerEntryEntity debit = buildEntry(paymentId, node.get("accountId").asText(), "DEBIT", amount, currency);
-            LedgerEntryEntity credit = buildEntry(paymentId, node.get("merchantId").asText(), "CREDIT", amount, currency);
-            ledgerEntryRepository.save(debit);
-            ledgerEntryRepository.save(credit);
-        }
-
-        ProcessedEventEntity processedEventEntity = new ProcessedEventEntity();
-        processedEventEntity.setEventId(eventId);
-        processedEventEntity.setEventType(eventType);
-        processedEventEntity.setProcessedAt(Instant.now());
-        processedEventRepository.save(processedEventEntity);
-        log.info("processed event {} ({})", eventId, eventType);
     }
 
     private LedgerEntryEntity buildEntry(UUID paymentId, String accountId, String type, BigDecimal amount, String currency){

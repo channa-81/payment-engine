@@ -1,14 +1,22 @@
 server:
   port: 8082
 
+logging:
+  file:
+    name: logs/ledger-reconciliation-service.log
+  structured:
+    format:
+      console: logstash
+      file: logstash
+
 spring:
   application:
     name: ledger-reconciliation-service
 
   datasource:
-    url: jdbc:postgresql://localhost:5432/payment_db
+    url: jdbc:postgresql://localhost:5433/payment_db
     username: postgres
-    password: password
+    password: ${DB_PASSWORD:password}
 
   jpa:
     hibernate:
@@ -17,6 +25,7 @@ spring:
   flyway:
     enabled: true
     baseline-on-migrate: true
+    baseline-version: 0
     table: flyway_ledger_history
 
   kafka:

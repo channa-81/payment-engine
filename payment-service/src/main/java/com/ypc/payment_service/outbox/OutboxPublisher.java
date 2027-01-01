@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
 
 import com.ypc.payment_service.entity.OutboxEventEntity;
 import com.ypc.payment_service.repository.OutboxEventRepository;
@@ -19,6 +20,7 @@ import jakarta.transaction.Transactional;
  * <p>Events are processed in creation order and retried until they either publish
  * successfully or reach the configured failure threshold.</p>
  */
+@Component
 public class OutboxPublisher {
 
     private static final Logger logger = LoggerFactory.getLogger(OutboxPublisher.class);
@@ -61,7 +63,12 @@ public class OutboxPublisher {
                 event.setStatus("PUBLISHED");
                 event.setPublishedAt(Instant.now());
                 outboxRepository.save(event);
-                logger.info("Published outbox event {} for payment {}", event.getId(), event.getAggregateId());
+                logger.atInfo()
+                        .addKeyValue("eventName", "outbox.event.published")
+                        .addKeyValue("outboxEventId", event.getId())
+                        .addKeyValue("paymentId", event.getAggregateId())
+                        .addKeyValue("topic", TOPIC)
+                        .log("Outbox event published");
 
             } catch (Exception e) {
                 // Increment the retry count and stop retrying after five failed attempts.
@@ -70,7 +77,16 @@ public class OutboxPublisher {
                     event.setStatus("FAILED");
                 }
                 outboxRepository.save(event);
-                logger.error("Failed to publish outbox event {} (attempt {})", event.getId(), event.getRetryCount(), e);
+                logger.atError()
+                        .addKeyValue("eventName", "outbox.event.publish_failed")
+                        .addKeyValue("outboxEventId", event.getId())
+                        .addKeyValue("paymentId", event.getAggregateId())
+                        .addKeyValue("topic", TOPIC)
+                        .addKeyValue("retryCount", event.getRetryCount())
+                        .addKeyValue("terminalFailure", "FAILED".equals(event.getStatus()))
+                        .addKeyValue("errorType", e.getClass().getSimpleName())
+                        .setCause(e)
+                        .log("Outbox event publication failed");
             }
         }
     }

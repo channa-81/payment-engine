@@ -1,13 +1,21 @@
 server:
   port: 8081
 
+logging:
+  file:
+    name: logs/payment-service.log
+  structured:
+    format:
+      console: logstash
+      file: logstash
+
 spring:
   application:
     name: payment-service
   datasource:
-    url: jdbc:postgresql://localhost:5432/payment_db
+    url: jdbc:postgresql://localhost:5433/payment_db
     username: postgres
-    password: password
+    password: ${DB_PASSWORD:password}
   jpa:
     hibernate:
       ddl-auto: validate   # Flyway owns schema changes, NOT Hibernate!
@@ -17,7 +25,7 @@ spring:
         format_sql: true
   flyway:
     enabled: true
-    baseline-on-migrate: true
+    baseline-on-migrate: false
   kafka:
     bootstrap-servers: localhost:9092
     producer:

@@ -1,0 +1,20 @@
+$kind: http-request
+url: http://localhost:8081/api/v1/payments
+method: POST
+headers:
+  Content-Type: application/json
+  Idempotency-Key: key-1004
+body:
+  type: json
+  content: "{\r
+
+    \    \"accountId\": \"ACC-1\",\r
+
+    \    \"merchantId\": \"MER-1\",\r
+
+    \    \"amount\": 500.00,\r
+
+    \    \"currency\": \"INR\"\r
+
+    }"
+order: 1000
